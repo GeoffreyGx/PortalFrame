@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod appicon;
 mod awake;
 mod bracket;
 mod gallery;
@@ -20,6 +21,16 @@ fn main() -> eframe::Result {
     point_to_bundled_drivers();
 
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--export-icon") {
+        // Writes a macOS .iconset (used by scripts/bundle-macos.sh to build AppIcon.icns)
+        let dir = args.get(i + 1).map(std::path::PathBuf::from).unwrap_or_else(|| "AppIcon.iconset".into());
+        if let Err(e) = appicon::export(&dir) {
+            eprintln!("Icon export failed: {e}");
+            std::process::exit(1);
+        }
+        println!("Wrote {}", dir.display());
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--probe") {
         probe::run(args.get(i + 1).cloned());
         return Ok(());

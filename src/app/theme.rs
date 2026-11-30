@@ -78,31 +78,7 @@ pub(super) fn style(ctx: &egui::Context) {
     });
 }
 
+/// Window / Dock icon (see `appicon` for the macOS-template design).
 pub fn icon() -> egui::IconData {
-    // Procedural app icon: amber aperture ring on dark rounded square.
-    let n = 128usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    let c = n as f32 / 2.0;
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let d = (dx * dx + dy * dy).sqrt();
-            // rounded square mask
-            let q = (dx.abs() - 44.0).max(0.0).hypot((dy.abs() - 44.0).max(0.0));
-            let inside = q < 18.0;
-            let i = (y * n + x) * 4;
-            if !inside {
-                continue;
-            }
-            let (mut r, mut g, mut b) = (20u8, 22u8, 27u8);
-            let ang = dy.atan2(dx);
-            let blade =
-                ((ang * 6.0 / std::f32::consts::TAU).rem_euclid(1.0) - 0.5).abs() < 0.07 && d > 14.0 && d < 36.0;
-            if (d > 36.0 && d < 44.0) || blade {
-                (r, g, b) = (245, 165, 36);
-            }
-            rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-        }
-    }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+    crate::appicon::icon_data()
 }
