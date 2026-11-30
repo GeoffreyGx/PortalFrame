@@ -1,0 +1,15 @@
+[package]
+name = "portalframe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "persistence", "wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[build-dependencies]
+pkg-config = "0.3.34"
