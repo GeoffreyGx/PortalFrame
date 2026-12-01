@@ -416,6 +416,7 @@ impl Worker {
         let ui = self.ui.clone();
         let dir = self.save.dir.clone();
         let (hi, lo) = (self.shared.hi.load(Ordering::Relaxed), self.shared.lo.load(Ordering::Relaxed));
+        let colors = self.shared.clip_colors();
         self.log(Level::Info, format!("Merging {} frames into HDR…", jpegs.len()));
         let _ = std::thread::Builder::new().name("hdr-merge".into()).spawn(move || {
             let send = |m: Msg| {
@@ -435,9 +436,9 @@ impl Worker {
                     send(Msg::Log(Level::Info, format!("HDR merged ({w}×{h}) in {:.1}s", t.elapsed().as_secs_f32())));
                     send(Msg::Saved(path.clone()));
                     if let Ok(rgb) = imaging::decode_jpeg(&jpg, Some(2048)) {
-                        let a = imaging::analyze(&rgb, true, hi, lo);
+                        let a = imaging::analyze(&rgb, Some(colors), hi, lo);
                         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                        send(Msg::Review(Box::new(Frame { rgb, analyzed: a }), name));
+                        send(Msg::Review(Box::new(Frame { rgb, analyzed: a }), name, Some(path.clone())));
                     }
                 }
                 Err(e) => send(Msg::Log(Level::Error, format!("HDR merge failed: {e}"))),
@@ -458,7 +459,8 @@ impl Worker {
             return None;
         }
         let delete_after = target == SaveTarget::Computer && self.shots_in_ram();
-        let mut review: Option<(Vec<u8>, String)> = None;
+        let mut review: Option<(Vec<u8>, String, Option<std::path::PathBuf>)> = None;
+        let mut orientation: Option<u8> = None;
         for p in files {
             let ext = Path::new(&p.name)
                 .extension()
@@ -483,26 +485,35 @@ impl Worker {
                 // Shots captured to the camera's RAM must be removed or it fills up
                 let _ = cam.delete(&p);
             }
+            let mut saved = None;
             if target != SaveTarget::Card {
                 let path = unique_path(&dir, base, &ext);
                 match std::fs::write(&path, &data) {
-                    Ok(()) => self.send(Msg::Saved(path)),
+                    Ok(()) => {
+                        saved = Some(path.clone());
+                        self.send(Msg::Saved(path))
+                    }
                     Err(e) => self.log(Level::Error, format!("Writing {} failed: {e}", path.display())),
                 }
             }
+            let o = if is_jpeg { imaging::jpeg_orientation(&data) } else { imaging::tiff_orientation(&data) };
+            orientation = orientation.or(o);
             if is_jpeg {
-                review = Some((data, p.name.clone()));
+                review = Some((data, p.name.clone(), saved));
             }
         }
-        let (data, name) = review?;
+        if let Some(o) = orientation {
+            self.send(Msg::ShotOrientation(o));
+        }
+        let (data, name, saved) = review?;
         if let Ok(rgb) = imaging::decode_jpeg(&data, Some(2048)) {
             let a = imaging::analyze(
                 &rgb,
-                true,
+                Some(self.shared.clip_colors()),
                 self.shared.hi.load(Ordering::Relaxed),
                 self.shared.lo.load(Ordering::Relaxed),
             );
-            self.send(Msg::Review(Box::new(Frame { rgb, analyzed: a }), name));
+            self.send(Msg::Review(Box::new(Frame { rgb, analyzed: a }), name, saved));
         }
         Some(data)
     }

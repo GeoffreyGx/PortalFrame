@@ -141,7 +141,12 @@ pub enum Msg {
     ModeChanged(String),
     /// Live view was switched off by the worker (camera stopped delivering frames).
     LiveStopped,
-    Review(Box<Frame>, String),
+    /// Picture to review, its name, and where it was saved (for the HDR view)
+    Review(Box<Frame>, String, Option<PathBuf>),
+    /// EXIF orientation (1-8) of the newest shot, for live-view auto-rotation
+    ShotOrientation(u8),
+    /// Camera roll in degrees from the Canon live-view data (patched libgphoto2)
+    LevelRoll(f32),
     Saved(PathBuf),
     Seq(Option<SeqProgress>),
     /// Shot counter advanced (persisted by the UI)
@@ -161,12 +166,31 @@ pub struct Shared {
     pub peak: AtomicBool,
     pub peak_level: AtomicU8,
     pub peak_color: AtomicU32,
+    /// Level overlay shown: poll the camera's tilt angle quickly during live view
+    pub level: AtomicBool,
+    /// Clipping-overlay colours (RGB packed as 0x00RRGGBB): highlights, shadows
+    pub clip_hot: AtomicU32,
+    pub clip_cold: AtomicU32,
     /// Latest live-view frame. Overwritten, never queued: a stalled UI (e.g. a native
     /// file dialog open) costs one frame of memory, not hundreds.
     pub live_frame: Mutex<Option<Frame>>,
 }
 
 impl Shared {
+    /// Clipping-overlay colours `[highlights, shadows]`.
+    pub fn clip_colors(&self) -> [egui::Color32; 2] {
+        [&self.clip_hot, &self.clip_cold].map(|c| {
+            let [_, r, g, b] = c.load(Ordering::Relaxed).to_be_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        })
+    }
+
+    pub fn set_clip_colors(&self, hot: [u8; 3], cold: [u8; 3]) {
+        let pack = |[r, g, b]: [u8; 3]| u32::from_be_bytes([0, r, g, b]);
+        self.clip_hot.store(pack(hot), Ordering::Relaxed);
+        self.clip_cold.store(pack(cold), Ordering::Relaxed);
+    }
+
     pub fn take_live_frame(&self) -> Option<Frame> {
         self.live_frame.lock().ok()?.take()
     }
@@ -174,6 +198,36 @@ impl Shared {
 
 /// Settings that hold the exposure mode, per brand.
 pub const MODE_KEYS: &[&str] = &["autoexposuremode", "autoexposuremodedial", "expprogram", "exposureprogram"];
+
+/// Read-only setting added by PortalFrame's libgphoto2 patch: the non-image blocks
+/// of the last Canon live-view frame as `evf <type>:<hex> ... | evt <code>:<hex> ...`.
+pub const CANON_EXTRA: &str = "pfeosextra";
+
+/// Canon SetRequestRollingPitchingLevel (PTP 0x913E) through libgphoto2's generic
+/// "opcode" setting. The parameter is 0 to START and 1 to stop (EDSDK's
+/// RequestRollPitchLevel; confirmed in EOS Utility's own log with an EOS 760D).
+pub const LEVEL_START: &str = "0x913E,0x0";
+pub const LEVEL_STOP: &str = "0x913E,0x1";
+
+/// Roll and pitch (degrees, -180..180) from block 0x10 of the Canon live-view data:
+/// a status word (0 = no reading yet), a flag word, then roll and pitch in hundredths
+/// of a degree (0..36000). Seen on an EOS R6 Mark III and an EOS 760D (roll only:
+/// its pitch stays 0). The block appears once 0x913E,0 has been sent.
+fn canon_level(extra: &str) -> Option<(f32, f32)> {
+    let evf = extra.split('|').next()?.trim().strip_prefix("evf")?;
+    let hex = evf.split_whitespace().find_map(|b| b.strip_prefix("10:"))?;
+    let bytes: Vec<u8> =
+        (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    let word = |i: usize| Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+    if word(0)? == 0 {
+        return None; // first frame after the request: sensor not read yet
+    }
+    let deg = |h: u32| {
+        let d = (h % 36000) as f32 / 100.0;
+        if d > 180.0 { d - 360.0 } else { d }
+    };
+    Some((deg(word(8)?), deg(word(12)?)))
+}
 
 /// Parse libgphoto2's `PTP Property d105 changed, "autoexposuremode" to "AV"`.
 fn parse_prop_event(s: &str) -> Option<(String, String)> {
@@ -217,6 +271,10 @@ struct Session {
     restore_shutter: Option<(&'static str, String)>,
     fails: u32,
     warned_card_only: bool,
+    /// Last read of the tilt angle for the level overlay
+    last_level: Option<Instant>,
+    /// Canon level request (PTP 0x913E) sent for this live-view run
+    level_requested: bool,
 }
 
 pub struct Worker {
@@ -318,6 +376,7 @@ impl Worker {
             // 3. Live view
             if self.s.live {
                 self.live_frame();
+                self.poll_level();
             }
 
             // 4. Camera events (physical shutter, dial changes)
@@ -358,6 +417,7 @@ impl Worker {
                 }
                 self.s.live = on;
                 self.s.lcd_applied = None;
+                self.s.level_requested = false;
                 if !on && self.has("viewfinder") {
                     self.set("viewfinder", Value::Int(0)); // Canon: end live view, mirror down
                 }
@@ -678,7 +738,7 @@ impl Worker {
                         let sh = &self.shared;
                         let mut a = imaging::analyze(
                             &rgb,
-                            sh.mask.load(Ordering::Relaxed),
+                            sh.mask.load(Ordering::Relaxed).then(|| sh.clip_colors()),
                             sh.hi.load(Ordering::Relaxed),
                             sh.lo.load(Ordering::Relaxed),
                         );
@@ -709,6 +769,58 @@ impl Worker {
                     );
                 }
             }
+        }
+    }
+
+    /// Re-read only the tilt angle (Nikon "orientation2") a few times a second while
+    /// the level overlay is shown; a full settings refresh is far too slow for it.
+    fn poll_level(&mut self) {
+        const KEY: &str = "orientation2";
+        if !self.shared.level.load(Ordering::Relaxed) {
+            if self.s.level_requested
+                && let Some(cam) = &self.cam
+            {
+                self.s.level_requested = false;
+                let _ = cam.set_config("opcode", &Value::Text(LEVEL_STOP.into()));
+            }
+            return;
+        }
+        if self.node(CANON_EXTRA).is_some() {
+            return self.poll_canon_level();
+        }
+        if self.node(KEY).is_none() || self.s.last_level.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+            return;
+        }
+        self.s.last_level = Some(Instant::now());
+        let Some(cam) = &self.cam else { return };
+        let Ok(n) = cam.get_config(KEY) else { return };
+        if let Some(old) = self.s.config.as_mut().and_then(|c| c.find_mut(KEY))
+            && old.value.as_text() != n.value.as_text()
+        {
+            old.value = n.value.clone();
+            self.send(Msg::Patch(KEY.into(), n.value));
+        }
+    }
+
+    /// Canon EOS with the patched libgphoto2: the level travels in block 0x10 of the
+    /// live-view data, which the patch exposes. Reading a setting is not free on
+    /// Canon (libgphoto2 polls the camera's events first, a USB round trip), so this
+    /// runs 5 times a second, not after every frame.
+    fn poll_canon_level(&mut self) {
+        if self.s.level_requested && self.s.last_level.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+            return;
+        }
+        self.s.last_level = Some(Instant::now());
+        let Some(cam) = &self.cam else { return };
+        if !self.s.level_requested {
+            // Some bodies only send the level once asked, as EOS Utility does
+            self.s.level_requested = true;
+            let _ = cam.set_config("opcode", &Value::Text(LEVEL_START.into()));
+        }
+        if let Ok(n) = cam.get_config(CANON_EXTRA)
+            && let Some((roll, _pitch)) = canon_level(&n.value.as_text())
+        {
+            self.send(Msg::LevelRoll(roll));
         }
     }
 
@@ -922,6 +1034,9 @@ mod tests {
             lo: AtomicU8::new(4),
             release_macos: AtomicBool::new(false),
             camera_lcd: AtomicBool::new(false),
+            level: AtomicBool::new(false),
+            clip_hot: AtomicU32::new(0),
+            clip_cold: AtomicU32::new(0),
             peak: AtomicBool::new(false),
             peak_level: AtomicU8::new(50),
             peak_color: AtomicU32::new(0),
@@ -1037,8 +1152,8 @@ mod tests {
     fn live_frames_never_queue_up() {
         let (w, _rx) = worker();
         for v in [10u8, 20, 30] {
-            let rgb = RgbImage { w: 2, h: 1, px: Arc::new(vec![v; 6]) };
-            let a = imaging::analyze(&rgb, false, 250, 4);
+            let rgb = RgbImage { w: 2, h: 1, px: Arc::new(vec![v; 6]), space: Default::default() };
+            let a = imaging::analyze(&rgb, None, 250, 4);
             *w.shared.live_frame.lock().unwrap() = Some(Frame { rgb, analyzed: a });
         }
         let f = w.shared.take_live_frame().expect("latest frame");
@@ -1057,5 +1172,21 @@ mod tests {
         assert_eq!(v, "");
         assert!(parse_prop_event("PTP Property d105 changed").is_none());
         assert!(parse_prop_event("Focus Points 1,2").is_none());
+    }
+
+    #[test]
+    fn canon_level_from_live_view_block() {
+        // Block 0x10: status, flags, then roll 28.00° and pitch -1.00° (35900) in hundredths
+        let body: Vec<u8> = [2u32, 0, 2800, 35900].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+        let extra = format!("evf 4:01000000 10:{hex} a:028e0e6b3e010000 | evt ");
+        assert_eq!(canon_level(&extra), Some((28.0, -1.0)));
+        assert_eq!(canon_level("evf 4:01000000 11:00 | evt "), None, "no level block (EOS 760D)");
+        assert_eq!(canon_level("evf 10:0000 | evt "), None, "truncated block");
+        // Captured from an EOS 760D: tilted -4.50°, then +35.50°; the first frame has no reading
+        assert_eq!(canon_level("evf 10:0200000000000000de8a000000000000 | evt "), Some((-4.5, 0.0)));
+        assert_eq!(canon_level("evf 10:0200000000000000de0d000000000000 | evt "), Some((35.5, 0.0)));
+        assert_eq!(canon_level("evf 10:00000000000000000000000000030000 | evt "), None, "not read yet");
+        assert_eq!(canon_level(""), None);
     }
 }

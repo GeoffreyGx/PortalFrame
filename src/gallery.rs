@@ -14,6 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const JPEG_EXT: &[&str] = &["jpg", "jpeg"];
+/// Decoded by the OS (HEIF, AVIF): macOS only
+#[cfg(target_os = "macos")]
+const OS_EXT: &[&str] = crate::macimg::EXTRA_EXT;
+#[cfg(not(target_os = "macos"))]
+const OS_EXT: &[&str] = &[];
 const RAW_EXT: &[&str] = &["cr2", "cr3", "crw", "nef", "nrw", "arw", "raf", "orf", "rw2", "pef", "dng", "srw"];
 
 /// Decides when a folder needs rescanning: when its modification time changes (a
@@ -398,7 +403,9 @@ impl Gallery {
                 let sz = t.size_vec2();
                 let fit = (avail.width() / sz.x).min(avail.height() / sz.y);
                 let r = Rect::from_center_size(avail.center(), sz * fit);
-                painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                if !crate::hdrview::picture(ui, &show, r) {
+                    painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
                 if !have_large && !self.failed.contains(&show) {
                     painter.text(
                         r.right_top() + Vec2::new(-10.0, 10.0),
@@ -461,7 +468,7 @@ pub fn image_folders(base: &Path, depth: usize) -> Vec<FolderInfo> {
 
 pub fn is_image(p: &Path) -> bool {
     let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-    JPEG_EXT.contains(&ext.as_str()) || RAW_EXT.contains(&ext.as_str())
+    JPEG_EXT.contains(&ext.as_str()) || OS_EXT.contains(&ext.as_str()) || RAW_EXT.contains(&ext.as_str())
 }
 
 /// List image files in `dir`, grouping RAW + JPEG pairs by file stem. Newest first.
@@ -474,8 +481,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
         if name.starts_with('.') {
             continue;
         }
-        let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if !JPEG_EXT.contains(&ext.as_str()) && !RAW_EXT.contains(&ext.as_str()) {
+        if !is_image(&p) {
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
@@ -488,7 +494,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
     let mut out: Vec<Entry> = groups
         .into_iter()
         .map(|(stem, mut files)| {
-            files.sort_by_key(|(p, _)| !is_jpeg(p)); // JPEG first
+            files.sort_by_key(|(p, _)| !is_rendered(p)); // JPEG / HEIF first (shown), RAW after
             let modified = files.iter().map(|f| f.1).max().unwrap_or(SystemTime::UNIX_EPOCH);
             let mut kinds: Vec<String> = files
                 .iter()
@@ -514,15 +520,32 @@ fn is_jpeg(p: &Path) -> bool {
     p.extension().is_some_and(|x| JPEG_EXT.contains(&x.to_string_lossy().to_lowercase().as_str()))
 }
 
+/// A finished picture (JPEG, HEIF, AVIF) rather than a RAW
+fn is_rendered(p: &Path) -> bool {
+    is_jpeg(p) || p.extension().is_some_and(|x| OS_EXT.contains(&x.to_string_lossy().to_lowercase().as_str()))
+}
+
 pub fn load_image(p: &Path, max: u32) -> Option<ColorImage> {
+    #[cfg(target_os = "macos")]
+    if is_rendered(p) && !is_jpeg(p) {
+        let rgb = crate::macimg::decode_sdr(p, max)?;
+        let mut img = ColorImage::from_rgb([rgb.w, rgb.h], &rgb.px);
+        crate::colour::to_display(&rgb.space, &mut img);
+        return Some(img);
+    }
     let data = std::fs::read(p).ok()?;
     let rgb = if is_jpeg(p) {
         imaging::decode_jpeg(&data, Some(max)).ok()?
     } else {
-        // RAW: the embedded preview is usually unrotated; the RAW header has the orientation
-        imaging::decode_oriented(embedded_jpeg(&data)?, Some(max), imaging::tiff_orientation(&data)).ok()?
+        // RAW: the embedded preview is usually unrotated and untagged; the RAW header
+        // has the orientation and the colour space (Adobe RGB when the camera is set so)
+        let fallback_space = crate::colour::exif_space(&data);
+        imaging::decode_oriented(embedded_jpeg(&data)?, Some(max), imaging::tiff_orientation(&data), fallback_space)
+            .ok()?
     };
-    Some(ColorImage::from_rgb([rgb.w, rgb.h], &rgb.px))
+    let mut img = ColorImage::from_rgb([rgb.w, rgb.h], &rgb.px);
+    crate::colour::to_display(&rgb.space, &mut img);
+    Some(img)
 }
 
 /// Largest complete JPEG stream inside a RAW file (CR2/NEF/ARW/DNG/... all embed one).

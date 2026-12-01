@@ -237,12 +237,14 @@ impl App {
             .with_title("PortalFrame · Display 2")
             .with_inner_size(size)
             .with_min_inner_size([480.0, 320.0])
-            .with_icon(icon());
+            .with_icon(icon())
+            .with_transparent(cfg!(target_os = "macos")); // HDR pictures, see hdrview
         if let Some(p) = pos {
             b = b.with_position(p);
         }
         ctx.show_viewport_immediate(second_viewport(), b, |ui, _class| {
             let ctx = ui.ctx().clone();
+            let _hdr = crate::hdrview::FrameGuard(ctx.clone());
             let (close, outer, inner, full) = ctx.input(|i| {
                 let v = i.viewport();
                 (v.close_requested(), v.outer_rect, v.inner_rect, v.fullscreen)

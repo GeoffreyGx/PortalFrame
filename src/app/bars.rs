@@ -229,8 +229,10 @@ impl App {
             }
             ui.separator();
             ui.toggle_value(&mut self.prefs.grid, format!("{} Grid", icons::GRID));
+            ui.toggle_value(&mut self.prefs.level, "Level")
+                .on_hover_text("Electronic level overlay, top right of the live view (V)");
             ui.toggle_value(&mut self.prefs.clip, format!("{} Clipping", icons::CIRCLE_HALF))
-                .on_hover_text("Blink over-exposed (red) and crushed (blue) areas");
+                .on_hover_text("Blink over-exposed and crushed areas (C). Colours: Histogram card");
             ui.toggle_value(&mut self.prefs.peak, format!("{} Peaking", icons::CROSSHAIR))
                 .on_hover_text("Focus peaking: colour the edges that are in focus (P)");
             ui.menu_button(icons::CARET_DOWN, |ui| {
@@ -246,6 +248,46 @@ impl App {
                         }
                         if resp.on_hover_text(*name).clicked() {
                             self.prefs.peak_color = i;
+                        }
+                    }
+                });
+            });
+
+            // Live-view rotation
+            ui.separator();
+            let rot = self.live_rotation();
+            let label = if self.prefs.rotate_auto {
+                format!("{} Auto {rot}°", icons::ARROW_CLOCKWISE)
+            } else {
+                format!("{} {rot}°", icons::ARROW_CLOCKWISE)
+            };
+            if ui
+                .button(label)
+                .on_hover_text("Rotate live view 90° clockwise (O, Shift+O counter-clockwise)")
+                .clicked()
+            {
+                self.rotate_live(90);
+            }
+            ui.menu_button(icons::CARET_DOWN, |ui| {
+                ui.label(RichText::new("Live view rotation").strong());
+                ui.checkbox(&mut self.prefs.rotate_auto, "Auto-rotate").on_hover_text(
+                    "Follow the camera's orientation sensor, or the orientation of the last shot on cameras without one (Canon EOS)",
+                );
+                let src = if !self.prefs.rotate_auto {
+                    "Set by hand"
+                } else if self.sensor_rotation().is_some() {
+                    "Following the camera's orientation sensor"
+                } else if self.shot_rot.is_some() {
+                    "Following the last shot"
+                } else {
+                    "Take a shot to pick up the camera's orientation"
+                };
+                ui.label(RichText::new(src).size(12.0).color(DIM));
+                ui.horizontal(|ui| {
+                    for d in [0u16, 90, 180, 270] {
+                        if ui.selectable_label(!self.prefs.rotate_auto && rot == d, format!("{d}°")).clicked() {
+                            self.prefs.rotate = d;
+                            self.prefs.rotate_auto = false;
                         }
                     }
                 });

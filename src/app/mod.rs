@@ -16,6 +16,7 @@ use modules::*;
 use prefs::*;
 pub use theme::icon;
 use theme::*;
+pub(crate) use util::tag_windows_display_p3;
 use util::*;
 use viewer::*;
 
@@ -152,6 +153,8 @@ pub struct App {
     live_view: Option<View>,
     review: Option<View>,
     review_name: String,
+    /// File of the reviewed picture, when saved on the computer
+    review_path: Option<PathBuf>,
     show_review: bool,
     fps: f32,
     last_frame: Option<Instant>,
@@ -166,10 +169,16 @@ pub struct App {
     scanning: bool,
     zoom: u32,
     sensor: [f32; 2],
-    review_mask_params: (bool, u8, u8),
+    /// Clipping on, thresholds and colours the review mask was built with
+    review_mask_params: (bool, u8, u8, [u8; 3], [u8; 3]),
     mode_flash: Option<(String, Instant)>,
     mode: String,
+    /// AF point, normalised in the camera's (unrotated) frame
     af_point: Option<Pos2>,
+    /// Rotation of the newest shot from its EXIF, degrees clockwise
+    shot_rot: Option<u16>,
+    /// Latest roll from a Canon body's live-view data, and when it arrived
+    canon_roll: Option<(f32, Instant)>,
     held_now: Option<Hold>,
     held_prev: Option<Hold>,
     /// Fullscreen "focus" mode per window: only the main view, no panels
@@ -225,7 +234,11 @@ impl App {
             peak: AtomicBool::new(prefs.peak),
             peak_level: AtomicU8::new(prefs.peak_level),
             peak_color: std::sync::atomic::AtomicU32::new(u32::from_be_bytes(PEAK_COLORS[prefs.peak_color.min(4)].1)),
+            level: AtomicBool::new(prefs.level),
+            clip_hot: std::sync::atomic::AtomicU32::new(0),
+            clip_cold: std::sync::atomic::AtomicU32::new(0),
         });
+        shared.set_clip_colors(prefs.clip_hot, prefs.clip_cold);
         // Real options are pushed right after construction (see end of new()).
         let save = SaveOptions {
             dir: prefs.out_dir.clone(),
@@ -250,6 +263,7 @@ impl App {
             live_view: None,
             review: None,
             review_name: String::new(),
+            review_path: None,
             show_review: false,
             fps: 0.0,
             last_frame: None,
@@ -263,10 +277,12 @@ impl App {
             scanning: false,
             zoom: 1,
             sensor: [6000.0, 4000.0],
-            review_mask_params: (true, 0, 0),
+            review_mask_params: (true, 0, 0, imaging::CLIP_HOT, imaging::CLIP_COLD),
             mode_flash: None,
             mode: String::new(),
             af_point: None,
+            shot_rot: None,
+            canon_roll: None,
             held_now: None,
             held_prev: None,
             main_full: false,
@@ -316,6 +332,55 @@ impl App {
     fn cfg(&self, names: &[&str]) -> Option<&ConfigNode> {
         let c = self.config.as_ref()?;
         names.iter().find_map(|n| c.find(n))
+    }
+
+    /// Live-view rotation in effect, degrees clockwise.
+    fn live_rotation(&self) -> u16 {
+        if !self.prefs.rotate_auto {
+            return self.prefs.rotate % 360;
+        }
+        self.sensor_rotation().or(self.shot_rot).unwrap_or(0)
+    }
+
+    /// Tilt from the camera's electronic level, in degrees away from the nearest
+    /// level position, so portrait framing reads 0 too. Positive = turned clockwise.
+    /// Canon: live-view data (patched libgphoto2); Nikon: "orientation2".
+    /// None when the camera does not report it.
+    fn level_tilt(&self) -> Option<f32> {
+        let a = match self.canon_roll {
+            Some((r, t)) if t.elapsed() < Duration::from_secs(2) => r,
+            _ => {
+                let s = self.cfg(&["orientation2"])?.value.as_text();
+                s.trim().trim_end_matches('\'').trim().parse().ok()?
+            }
+        };
+        Some(a - 90.0 * (a / 90.0).round())
+    }
+
+    /// The camera's orientation sensor, where libgphoto2 exposes one (Nikon,
+    /// Canon PowerShot; not Canon EOS), corrected by what the shots taught us.
+    fn sensor_rotation(&self) -> Option<u16> {
+        let d = sensor_degrees(&self.cfg(&["orientation"])?.value.as_text())?;
+        Some(if self.prefs.rotate_flip { (360 - d) % 360 } else { d })
+    }
+
+    /// A shot arrived: remember its rotation, and check which way round the
+    /// camera's orientation sensor counts (90° vs 270°) against the EXIF.
+    fn on_shot_orientation(&mut self, exif: u8) {
+        let Some(e) = exif_degrees(exif) else { return };
+        self.shot_rot = Some(e);
+        if let Some(d) = self.cfg(&["orientation"]).and_then(|n| sensor_degrees(&n.value.as_text()))
+            && matches!(d, 90 | 270)
+            && matches!(e, 90 | 270)
+        {
+            self.prefs.rotate_flip = d != e;
+        }
+    }
+
+    /// Turn the live view by `step` degrees clockwise. Switches to manual rotation.
+    fn rotate_live(&mut self, step: u16) {
+        self.prefs.rotate = (self.live_rotation() + step) % 360;
+        self.prefs.rotate_auto = false;
     }
 
     /// The camera's current exposure mode (from the mode dial on most bodies).
@@ -391,6 +456,8 @@ impl App {
         self.shared.lo.store(self.prefs.lo, Ordering::Relaxed);
         self.shared.release_macos.store(self.prefs.release_macos, Ordering::Relaxed);
         self.shared.camera_lcd.store(self.prefs.camera_lcd, Ordering::Relaxed);
+        self.shared.set_clip_colors(self.prefs.clip_hot, self.prefs.clip_cold);
+        self.shared.level.store(self.prefs.level && self.live, Ordering::Relaxed);
         self.shared.peak.store(self.prefs.peak && self.live, Ordering::Relaxed);
         self.shared.peak_level.store(self.prefs.peak_level, Ordering::Relaxed);
         self.shared
@@ -472,6 +539,7 @@ impl App {
                         self.resolve_subfolder_keep();
                     } else {
                         self.new_session();
+                        self.shot_rot = None;
                     }
                     self.live = false;
                     self.zoom = 1;
@@ -497,16 +565,20 @@ impl App {
                         n.value = v;
                     }
                 }
+                Msg::ShotOrientation(o) => self.on_shot_orientation(o),
+                Msg::LevelRoll(r) => self.canon_roll = Some((r, Instant::now())),
                 Msg::Mode(m) => self.mode = m,
                 Msg::ModeChanged(m) => self.mode_flash = Some((m, Instant::now())),
                 Msg::LiveStopped => {
                     self.live = false;
                     self.zoom = 1;
                 }
-                Msg::Review(f, name) => {
-                    self.review_mask_params = (true, self.prefs.hi, self.prefs.lo);
+                Msg::Review(f, name, path) => {
+                    let p = &self.prefs;
+                    self.review_mask_params = (true, p.hi, p.lo, p.clip_hot, p.clip_cold);
                     upload(ctx, &mut self.review, "review", *f);
                     self.review_name = name;
+                    self.review_path = path;
                     if !self.live {
                         self.show_review = true;
                     }
@@ -541,18 +613,37 @@ impl App {
             }
         }
 
-        // Re-compute the review clipping mask when thresholds change
+        // Re-compute the review clipping mask when thresholds or colours change
         if let Some(r) = &mut self.review {
-            let want = (self.prefs.clip, self.prefs.hi, self.prefs.lo);
+            let p = &self.prefs;
+            let want = (p.clip, p.hi, p.lo, p.clip_hot, p.clip_cold);
             if want.0 && want != self.review_mask_params {
                 self.review_mask_params = want;
-                let a = imaging::analyze(&r.rgb, true, want.1, want.2);
+                let colors = [want.3, want.4].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+                let a = imaging::analyze(&r.rgb, Some(colors), want.1, want.2);
                 if let Some(m) = a.mask {
                     r.mask = Some(ctx.load_texture("review-mask", m, TextureOptions::LINEAR));
                 }
                 r.clip = (a.clip_hi, a.clip_lo);
             }
         }
+    }
+}
+
+/// libgphoto2's orientation readout ("0'", "90'", "180'", "270'") in degrees.
+fn sensor_degrees(s: &str) -> Option<u16> {
+    let d: u16 = s.trim().strip_suffix('\'')?.trim().parse().ok()?;
+    matches!(d, 0 | 90 | 180 | 270).then_some(d)
+}
+
+/// Clockwise rotation an EXIF orientation asks for; mirrored values are ignored.
+fn exif_degrees(o: u8) -> Option<u16> {
+    match o {
+        1 => Some(0),
+        6 => Some(90),
+        3 => Some(180),
+        8 => Some(270),
+        _ => None,
     }
 }
 
@@ -595,7 +686,13 @@ fn upload(ctx: &egui::Context, slot: &mut Option<View>, name: &str, f: worker::F
 // ---------------------------------------------------------------------------
 
 impl eframe::App for App {
+    /// Opaque: the windows are transparent only where an HDR picture shows through.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        tag_windows_display_p3();
         self.pump(ctx);
         self.sync_shared();
         let errs: Vec<String> = std::mem::take(&mut self.gallery.errors)
@@ -615,6 +712,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let _hdr = crate::hdrview::FrameGuard(ctx.clone());
         let os_full = ctx.input(|i| i.viewport().fullscreen);
         self.follow_os_fullscreen(Win::Main, os_full);
         self.shortcuts(&ctx, Win::Main);
@@ -700,7 +798,7 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        let (space, esc, l, g, c, r, p, f) = ctx.input(|i| {
+        let (space, esc, l, g, c, r, p, f, o, v) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::Escape),
@@ -710,6 +808,8 @@ impl App {
                 i.key_pressed(Key::R),
                 i.key_pressed(Key::P) && !i.modifiers.shift, // Shift+P = RapidRAW "pick"
                 i.key_pressed(Key::F),
+                i.key_pressed(Key::O).then_some(if i.modifiers.shift { 270 } else { 90 }),
+                i.key_pressed(Key::V),
             )
         });
         let full = match win {
@@ -763,6 +863,12 @@ impl App {
         }
         if g {
             self.prefs.grid ^= true;
+        }
+        if v {
+            self.prefs.level ^= true;
+        }
+        if let Some(step) = o {
+            self.rotate_live(step);
         }
         if c {
             self.prefs.clip ^= true;

@@ -7,6 +7,7 @@ use eframe::egui::{FontData, FontDefinitions, FontFamily};
 pub const FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
 
 pub const APERTURE: &str = "\u{E00A}";
+pub const ARROW_CLOCKWISE: &str = "\u{E036}";
 pub const ARROW_DOWN: &str = "\u{E03E}";
 pub const ARROW_RIGHT: &str = "\u{E06C}";
 pub const ARROW_SQUARE_OUT: &str = "\u{E5DE}";

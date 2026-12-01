@@ -37,9 +37,21 @@ impl App {
                             });
                         });
                     }
-                    ui.collapsing(RichText::new("Clipping thresholds").size(12.0).color(DIM), |ui| {
-                        ui.add(egui::Slider::new(&mut this.prefs.hi, 200..=255).text("highlights ≥"));
-                        ui.add(egui::Slider::new(&mut this.prefs.lo, 0..=40).text("shadows ≤"));
+                    ui.collapsing(RichText::new("Clipping thresholds & colours").size(12.0).color(DIM), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.color_edit_button_srgb(&mut this.prefs.clip_hot).on_hover_text("Highlight colour");
+                            ui.add(egui::Slider::new(&mut this.prefs.hi, 200..=255).text("highlights ≥"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.color_edit_button_srgb(&mut this.prefs.clip_cold).on_hover_text("Shadow colour");
+                            ui.add(egui::Slider::new(&mut this.prefs.lo, 0..=40).text("shadows ≤"));
+                        });
+                        if (this.prefs.clip_hot, this.prefs.clip_cold) != (imaging::CLIP_HOT, imaging::CLIP_COLD)
+                            && ui.small_button("Default colours").clicked()
+                        {
+                            this.prefs.clip_hot = imaging::CLIP_HOT;
+                            this.prefs.clip_cold = imaging::CLIP_COLD;
+                        }
                     });
                 },
                 self,

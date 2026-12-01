@@ -7,11 +7,19 @@
 #   SIGN_IDENTITY=- ./scripts/bundle-macos.sh # ad-hoc (local use only)
 #
 # Needs: brew install libgphoto2, Xcode command line tools (codesign, iconutil).
+# Run ./scripts/build-libgphoto2.sh first to ship the patched libgphoto2 (Canon EOS level).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-GP_PREFIX=$(brew --prefix libgphoto2)
+# The patched libgphoto2 (scripts/build-libgphoto2.sh) when built, else Homebrew's.
+# cargo build links the same one (build.rs), so the app and its drivers match.
+if [[ -d target/libgphoto2/lib/libgphoto2 ]]; then
+  GP_PREFIX=$PWD/target/libgphoto2
+  echo "Bundling patched libgphoto2 from $GP_PREFIX"
+else
+  GP_PREFIX=$(brew --prefix libgphoto2)
+fi
 if [[ -z "${SIGN_IDENTITY:-}" ]]; then
   SIGN_IDENTITY=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
   SIGN_IDENTITY=${SIGN_IDENTITY:--}

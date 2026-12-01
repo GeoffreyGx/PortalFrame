@@ -34,3 +34,32 @@ pub(super) fn parse_dur(s: &str) -> Option<f64> {
     }
     Some(total)
 }
+
+/// Tag every window of the app (main and Display 2) as Display P3, matching what
+/// `colour::display_space` converts pictures to; macOS then matches it to each screen.
+/// Also gives back the standard window background: the windows are created
+/// transparent for the HDR view (see `hdrview`), which would leave the title bar
+/// see-through; the background is painted beneath the HDR layers, so they still show.
+/// Cheap enough to call every frame, so windows opened later are covered too.
+#[cfg(target_os = "macos")]
+pub(crate) fn tag_windows_display_p3() {
+    use objc2_app_kit::{NSApplication, NSColor, NSColorSpace};
+    use objc2_foundation::MainThreadMarker;
+    if std::env::var_os("PORTALFRAME_NO_P3").is_some() {
+        return; // diagnostics: compare with the untagged window
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let p3 = NSColorSpace::displayP3ColorSpace();
+    let bg = NSColor::windowBackgroundColor();
+    for w in NSApplication::sharedApplication(mtm).windows().iter() {
+        if w.colorSpace().as_deref() != Some(&*p3) {
+            w.setColorSpace(Some(&p3));
+        }
+        if w.backgroundColor() != bg {
+            w.setBackgroundColor(Some(&bg));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn tag_windows_display_p3() {}

@@ -186,3 +186,87 @@ fn quick_reconnect_keeps_the_session_folder() {
     app.pump(&ctx);
     assert_eq!(app.prefs.session, session + 1);
 }
+
+#[test]
+fn rotation_maps_points_and_back() {
+    let p = Pos2::new(0.2, 0.7);
+    // Corners turn clockwise: top-left lands top-right at 90°
+    assert_eq!(rotate_norm(Pos2::new(0.0, 0.0), 90), Pos2::new(1.0, 0.0));
+    assert_eq!(rotate_norm(Pos2::new(0.0, 0.0), 270), Pos2::new(0.0, 1.0));
+    for d in [0u16, 90, 180, 270] {
+        let back = rotate_norm(rotate_norm(p, d), (360 - d) % 360);
+        assert!((back - p).length() < 1e-6, "{d}° does not round-trip");
+    }
+    assert_eq!(sensor_degrees("90'"), Some(90));
+    assert_eq!(sensor_degrees("0'"), Some(0));
+    assert_eq!(sensor_degrees("Unknown value 0x0004"), None);
+    assert_eq!(sensor_degrees("45'"), None);
+    assert_eq!(exif_degrees(6), Some(90));
+    assert_eq!(exif_degrees(2), None); // mirrored
+}
+
+#[test]
+fn auto_rotation_follows_sensor_then_shots() {
+    let ctx = egui::Context::default();
+    let mut app = App::build(&ctx, Prefs::default());
+    app.prefs.rotate = 180;
+    assert_eq!(app.live_rotation(), 180, "manual rotation");
+    app.rotate_live(90);
+    assert_eq!((app.prefs.rotate, app.live_rotation()), (270, 270));
+
+    // Auto without a sensor (Canon EOS): follows the last shot's EXIF
+    app.prefs.rotate_auto = true;
+    assert_eq!(app.live_rotation(), 0, "no information yet");
+    app.on_shot_orientation(8);
+    assert_eq!(app.live_rotation(), 270);
+    // Rotating by hand leaves auto mode, starting from what is shown
+    app.rotate_live(90);
+    assert!(!app.prefs.rotate_auto);
+    assert_eq!(app.live_rotation(), 0);
+
+    // With a sensor: it wins, and a disagreeing shot flips its direction
+    app.prefs.rotate_auto = true;
+    let mut sensor = radio("orientation", "Camera Orientation", "90'", &[]);
+    sensor.kind = WidgetKind::Text;
+    let mut root = radio("main", "main", "", &[]);
+    root.children = vec![sensor];
+    app.config = Some(root);
+    assert_eq!(app.live_rotation(), 90);
+    app.on_shot_orientation(8); // the shot says 270°
+    assert!(app.prefs.rotate_flip);
+    assert_eq!(app.live_rotation(), 270);
+    app.on_shot_orientation(6); // agrees again
+    assert_eq!(app.live_rotation(), 90);
+}
+
+#[test]
+fn level_reads_tilt_from_nearest_level_position() {
+    let ctx = egui::Context::default();
+    let mut app = App::build(&ctx, Prefs::default());
+    assert_eq!(app.level_tilt(), None, "no camera data: overlay says so");
+    let set = |app: &mut App, v: &str| {
+        let mut n = radio("orientation2", "Camera Orientation", v, &[]);
+        n.kind = WidgetKind::Text;
+        let mut root = radio("main", "main", "", &[]);
+        root.children = vec![n];
+        app.config = Some(root);
+    };
+    for (v, want) in [("3'", 3.0), ("-2'", -2.0), ("358'", -2.0), ("92'", 2.0), ("268'", -2.0), ("0'", 0.0)] {
+        set(&mut app, v);
+        assert_eq!(app.level_tilt(), Some(want), "{v}");
+    }
+    // A fresh Canon reading wins over the Nikon setting
+    app.canon_roll = Some((-3.5, Instant::now()));
+    assert_eq!(app.level_tilt(), Some(-3.5));
+    app.canon_roll = Some((-3.5, Instant::now() - Duration::from_secs(5)));
+    assert_eq!(app.level_tilt(), Some(0.0), "stale Canon reading ignored");
+}
+
+#[test]
+fn clip_colours_reach_the_worker_and_the_review_mask() {
+    let ctx = egui::Context::default();
+    let app = App::build(&ctx, Prefs { clip_hot: [10, 200, 30], ..Default::default() });
+    let [hot, cold] = app.shared.clip_colors();
+    assert_eq!(hot, Color32::from_rgb(10, 200, 30));
+    assert_eq!(cold, Color32::from_rgb(40, 120, 255));
+}

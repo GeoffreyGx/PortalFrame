@@ -140,7 +140,9 @@ impl LastShots {
                     let sz = t.size_vec2();
                     let fit = (rect.width() / sz.x).min(rect.height() / sz.y);
                     let img = Rect::from_center_size(rect.center(), sz * fit);
-                    painter.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    if !crate::hdrview::picture(ui, &show, img) {
+                        painter.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
                     if meta.flag == Some(rapidraw::Flag::Reject) {
                         painter.rect_filled(img, CornerRadius::ZERO, Color32::from_black_alpha(140));
                     }

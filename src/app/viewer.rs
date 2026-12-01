@@ -33,8 +33,9 @@ impl App {
             return;
         };
 
-        // Fit image
-        let [w, h] = v.size;
+        // Fit image. Shots are already upright (EXIF); only live view is rotated.
+        let rot = if reviewing { 0 } else { self.live_rotation() };
+        let [w, h] = if rot % 180 == 90 { [v.size[1], v.size[0]] } else { v.size };
         let aspect = w as f32 / h.max(1) as f32;
         let mut size = avail.size();
         if size.x / size.y > aspect {
@@ -43,22 +44,24 @@ impl App {
             size.y = size.x / aspect;
         }
         let rect = Rect::from_center_size(avail.center(), size);
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        painter.image(v.tex.id(), rect, uv, Color32::WHITE);
+        let hdr = reviewing && self.review_path.as_deref().is_some_and(|p| crate::hdrview::picture(ui, p, rect));
+        if !hdr {
+            paint_rotated(&painter, v.tex.id(), rect, rot, Color32::WHITE);
+        }
 
         if self.prefs.clip
             && let Some(m) = &v.mask
         {
             let t = ui.input(|i| i.time) as f32;
             let a = 0.45 + 0.4 * (t * 5.0).sin().abs();
-            painter.image(m.id(), rect, uv, Color32::from_white_alpha((a * 255.0) as u8));
+            paint_rotated(&painter, m.id(), rect, rot, Color32::from_white_alpha((a * 255.0) as u8));
             ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
         if self.prefs.peak
             && !reviewing
             && let Some(pk) = &v.peak
         {
-            painter.image(pk.id(), rect, uv, Color32::WHITE);
+            paint_rotated(&painter, pk.id(), rect, rot, Color32::WHITE);
         }
 
         if self.prefs.grid {
@@ -71,9 +74,18 @@ impl App {
             }
         }
 
+        if self.prefs.level && !reviewing {
+            self.paint_level(&painter, rect);
+        }
+
         // Badge
-        let badge =
-            if reviewing { format!("REVIEW · {}", self.review_name) } else { format!("{} LIVE", icons::RECORD) };
+        let badge = if reviewing {
+            format!("REVIEW · {}", self.review_name)
+        } else if rot != 0 {
+            format!("{} LIVE · {} {rot}°", icons::RECORD, icons::ARROW_CLOCKWISE)
+        } else {
+            format!("{} LIVE", icons::RECORD)
+        };
         let bpos = rect.left_top() + Vec2::new(10.0, 10.0);
         let galley = painter.layout_no_wrap(badge, FontId::proportional(12.0), if reviewing { TEXT } else { BAD });
         let br = Rect::from_min_size(bpos, galley.size() + Vec2::new(14.0, 8.0));
@@ -111,12 +123,13 @@ impl App {
             if let Some(p) = resp.interact_pointer_pos().filter(|_| clicked)
                 && rect.contains(p)
             {
-                let fx = (p.x - rect.left()) / rect.width();
-                let fy = (p.y - rect.top()) / rect.height();
-                let x = (fx * self.sensor[0]) as i32;
-                let y = (fy * self.sensor[1]) as i32;
+                let shown = Pos2::new((p.x - rect.left()) / rect.width(), (p.y - rect.top()) / rect.height());
+                // Back into the camera's own (unrotated) frame
+                let f = rotate_norm(shown, (360 - rot) % 360);
+                let x = (f.x * self.sensor[0]) as i32;
+                let y = (f.y * self.sensor[1]) as i32;
                 self.set_cfg("eoszoomposition", Value::Text(format!("{x},{y}")));
-                self.af_point = Some(Pos2::new(fx, fy));
+                self.af_point = Some(f);
                 if resp.double_clicked() && self.cfg(&["autofocusdrive"]).is_some() {
                     self.cmd(Cmd::Autofocus);
                 }
@@ -125,6 +138,7 @@ impl App {
                 .on_hover_text("Click: move AF point · Double-click: move + autofocus");
         }
         if let (Some(f), false) = (self.af_point, reviewing) {
+            let f = rotate_norm(f, rot);
             let c = Pos2::new(rect.left() + f.x * rect.width(), rect.top() + f.y * rect.height());
             let half = rect.width() * 0.04;
             let len = half * 0.45;
@@ -137,6 +151,40 @@ impl App {
         }
         // Last, so it sits on top of the picture
         self.paint_mode_flash(ui, &painter, avail);
+    }
+
+    /// Small electronic level in the top-right corner of the picture: a horizon
+    /// line that tilts with the camera against fixed level marks, and the angle.
+    fn paint_level(&self, painter: &egui::Painter, area: Rect) {
+        let size = Vec2::new(118.0, 64.0);
+        let r = Rect::from_min_size(Pos2::new(area.right() - size.x - 10.0, area.top() + 10.0), size);
+        painter.rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(170));
+        let Some(tilt) = self.level_tilt() else {
+            painter.text(r.center(), Align2::CENTER_CENTER, "No level data", FontId::proportional(11.0), DIM);
+            return;
+        };
+        let level = tilt.abs() < 0.5;
+        let col = if level { Color32::from_rgb(80, 220, 110) } else { TEXT };
+        let c = r.center() - Vec2::new(0.0, 8.0);
+        let half = 40.0;
+        // Fixed level marks at both ends
+        let mark = Stroke::new(2.0, Color32::from_white_alpha(90));
+        for sx in [-1.0, 1.0] {
+            let x = c.x + sx * (half + 6.0);
+            painter.line_segment([Pos2::new(x - 4.0, c.y), Pos2::new(x + 4.0, c.y)], mark);
+        }
+        // The horizon turns opposite to the camera, as it would in the frame
+        let a = (-tilt).clamp(-45.0, 45.0).to_radians();
+        let d = Vec2::new(a.cos(), a.sin()) * half;
+        painter.line_segment([c - d, c + d], Stroke::new(2.5, col));
+        painter.circle_filled(c, 2.5, col);
+        painter.text(
+            Pos2::new(r.center().x, r.bottom() - 11.0),
+            Align2::CENTER_CENTER,
+            format!("{tilt:+.0}°"),
+            FontId::monospace(12.0),
+            col,
+        );
     }
 
     /// Big "AV" pill over the viewer for a moment after the mode dial turns.
@@ -163,6 +211,34 @@ impl App {
         painter.galley(r.center() - galley.size() / 2.0, galley, TEXT);
         ui.ctx().request_repaint();
     }
+}
+
+/// Where a normalised point of an image lands once the image is turned `deg`
+/// degrees clockwise (0, 90, 180 or 270).
+pub(super) fn rotate_norm(p: Pos2, deg: u16) -> Pos2 {
+    match deg % 360 {
+        90 => Pos2::new(1.0 - p.y, p.x),
+        180 => Pos2::new(1.0 - p.x, 1.0 - p.y),
+        270 => Pos2::new(p.y, 1.0 - p.x),
+        _ => p,
+    }
+}
+
+/// Draw a texture into `rect`, turned `deg` degrees clockwise.
+fn paint_rotated(p: &egui::Painter, tex: egui::TextureId, rect: Rect, deg: u16, tint: Color32) {
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let back = (360 - deg % 360) % 360;
+    for (pos, n) in [
+        (rect.left_top(), Pos2::new(0.0, 0.0)),
+        (rect.right_top(), Pos2::new(1.0, 0.0)),
+        (rect.right_bottom(), Pos2::new(1.0, 1.0)),
+        (rect.left_bottom(), Pos2::new(0.0, 1.0)),
+    ] {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv: rotate_norm(n, back), color: tint });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
 }
 
 pub(super) fn draw_histogram(p: &egui::Painter, rect: Rect, h: Option<&Histogram>, mode: HistMode) {

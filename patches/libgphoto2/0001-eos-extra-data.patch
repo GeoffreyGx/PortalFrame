@@ -1,0 +1,108 @@
+--- a/camlibs/ptp2/ptp.h
++++ b/camlibs/ptp2/ptp.h
+@@ -4053,11 +4053,32 @@
+ 	 */
+ 	uint8_t		*response_packet;
+ 	uint16_t	response_packet_size;
++
++	/* PortalFrame: hex of the non-image blocks of the last Canon EOS live-view
++	 * frame (e.g. the electronic level), and of EOS events this library does not
++	 * decode (kept until read). Read through the "pfeosextra" setting. */
++	char			pf_evf_extra[2048];
++	char			pf_eos_unknown[2048];
+ };
+ 
+ /* Asynchronous event callback */
+ typedef void (*PTPEventCbFn)(PTPParams *params, uint16_t code, PTPContainer *event, void *user_data);
+ 
++/* PortalFrame: append "<tag><code>:<hex of up to 128 bytes> " to buf, if it fits. */
++static inline void
++ptp_pf_append_hex (char *buf, size_t bufsize, const char *tag, unsigned int code,
++		   const unsigned char *d, unsigned int len)
++{
++	size_t used = strlen (buf);
++	unsigned int i, n = len > 128 ? 128 : len;
++	if (used + strlen (tag) + 12 + 2 * n + 2 > bufsize)
++		return;
++	used += snprintf (buf + used, bufsize - used, "%s%x:", tag, code);
++	for (i = 0; i < n; i++)
++		used += snprintf (buf + used, bufsize - used, "%02x", d[i]);
++	snprintf (buf + used, bufsize - used, " ");
++}
++
+ /* last, but not least - ptp functions */
+ uint16_t ptp_usb_sendreq	(PTPParams* params, PTPContainer* req, int dataphase);
+ uint16_t ptp_usb_senddata	(PTPParams* params, PTPContainer* ptp,
+--- a/camlibs/ptp2/library.c
++++ b/camlibs/ptp2/library.c
+@@ -3687,6 +3687,7 @@
+ 
+ 				xdata = data;
+ 				GP_LOG_D ("total size: len=%d", size);
++				params->pf_evf_extra[0] = '\0';
+ 				while ((xdata-data) < size) {
+ 					uint32_t	len  = dtoh32a(xdata);
+ 					uint32_t	type = dtoh32a(xdata+4);
+@@ -3702,6 +3703,10 @@
+ 							GP_LOG_E ("len=%d larger than rest size %ld", len, (size-(xdata-data)));
+ 						}
+ 						GP_LOG_DATA ((char*)xdata, len, "get_viewfinder_image header:");
++						if (len >= 8 && len <= (size-(xdata-data)))
++							ptp_pf_append_hex (params->pf_evf_extra, sizeof (params->pf_evf_extra), "", type, xdata+8, len-8);
++						if (len == 0)
++							break;
+ 						xdata = xdata+len;
+ 						continue;
+ 					case 9:
+@@ -3733,6 +3738,10 @@
+ 							}
+ 							GP_LOG_D ("get_viewfinder_image header: len=%d type=%d", len, type);
+ 							GP_LOG_DATA ((char*)xdata, len, "get_viewfinder_image header:");
++							if (len >= 8)
++								ptp_pf_append_hex (params->pf_evf_extra, sizeof (params->pf_evf_extra), "", type, xdata+8, len-8);
++							if (len == 0)
++								break;
+ 							xdata = xdata+len;
+ 						}
+ 						free (data);
+--- a/camlibs/ptp2/ptp-pack.c
++++ b/camlibs/ptp2/ptp-pack.c
+@@ -2671,6 +2671,7 @@
+ 			}
+ 			if (size >= 0x8) {	/* event info */
+ 				ptp_debug_data (params, curdata + 8, size - 8);
++				ptp_pf_append_hex (params->pf_eos_unknown, sizeof (params->pf_eos_unknown), "", ec, curdata + 8, size - 8);
+ 			}
+ 			e[i].type = PTP_EOSEvent_Unknown;
+ 			break;
+--- a/camlibs/ptp2/config.c
++++ b/camlibs/ptp2/config.c
+@@ -11473,6 +11473,20 @@
+ 	{ 0,0,0,0,0,0,0 },
+ };
+ 
++/* PortalFrame: "evf <type>:<hex> ... | evt <code>:<hex> ..." (events are cleared once read) */
++static int
++_get_PF_EOSExtra(CONFIG_GET_ARGS) {
++	PTPParams	*params = &(camera->pl->params);
++	char		buf[sizeof (params->pf_evf_extra) + sizeof (params->pf_eos_unknown) + 16];
++
++	snprintf (buf, sizeof (buf), "evf %s| evt %s", params->pf_evf_extra, params->pf_eos_unknown);
++	params->pf_eos_unknown[0] = '\0';
++	gp_widget_new (GP_WIDGET_TEXT, _(menu->label), widget);
++	gp_widget_set_name (*widget, menu->name);
++	gp_widget_set_value (*widget, buf);
++	return GP_OK;
++}
++
+ static struct submenu camera_status_menu[] = {
+ 	{ N_("Serial Number"),          "serialnumber",     0,  0,  PTP_OC_GetDeviceInfo,   _get_PTP_Serial_STR,            _put_None },
+ 	{ N_("Camera Manufacturer"),    "manufacturer",     0,  0,  PTP_OC_GetDeviceInfo,   _get_PTP_Manufacturer_STR,      _put_None },
+@@ -11506,6 +11520,7 @@
+ 	{ N_("Lens Name"),              "lensname",         PTP_DPC_NIKON_LensID,                   PTP_VENDOR_NIKON,   PTP_DTC_UINT8,  _get_Nikon_LensID,              _put_None },
+ 	{ N_("Lens Name"),              "lensname",         PTP_DPC_CANON_EOS_LensName,             PTP_VENDOR_CANON,   PTP_DTC_STR,    _get_STR,                       _put_None },
+ 	{ N_("Lens Name"),              "lensname",         PTP_DPC_FUJI_LensNameAndSerial,         PTP_VENDOR_FUJI,    PTP_DTC_STR,    _get_STR,                       _put_None },
++	{ N_("EOS Extra Data"),         "pfeosextra",       0,                                      PTP_VENDOR_CANON,   PTP_OC_CANON_EOS_GetViewFinderData, _get_PF_EOSExtra,  _put_None },
+ 	{ N_("Serial Number"),          "eosserialnumber",  PTP_DPC_CANON_EOS_SerialNumber,         PTP_VENDOR_CANON,   PTP_DTC_STR,    _get_STR,                       _put_None },
+ 	{ N_("Shutter Counter"),        "shuttercounter",   PTP_DPC_CANON_EOS_ShutterCounter,       PTP_VENDOR_CANON,   PTP_DTC_UINT32, _get_INT,                       _put_None },
+ 	{ N_("Shutter Counter"),        "shuttercounter",   PTP_DPC_FUJI_TotalShotCount,            PTP_VENDOR_FUJI,    PTP_DTC_UINT32, _get_Fuji_Totalcount,           _put_None },

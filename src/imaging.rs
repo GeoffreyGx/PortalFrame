@@ -24,6 +24,8 @@ pub struct RgbImage {
     pub w: usize,
     pub h: usize,
     pub px: Arc<Vec<u8>>,
+    /// Colour space of `px` (the file's own values; converted only for display)
+    pub space: crate::colour::Space,
 }
 
 /// Result of analysing one frame.
@@ -41,14 +43,23 @@ pub struct Analyzed {
 /// Decode a JPEG, apply its EXIF orientation (so portrait shots stand upright) and
 /// optionally downscale so the longest side is at most `max_dim`.
 pub fn decode_jpeg(bytes: &[u8], max_dim: Option<u32>) -> Result<RgbImage, String> {
-    decode_oriented(bytes, max_dim, None)
+    decode_oriented(bytes, max_dim, None, None)
 }
 
-/// Like `decode_jpeg`, with a fallback orientation (EXIF value 1-8) for JPEGs that
-/// carry none themselves, e.g. the preview embedded in a RAW file.
-pub fn decode_oriented(bytes: &[u8], max_dim: Option<u32>, fallback: Option<u8>) -> Result<RgbImage, String> {
+/// Like `decode_jpeg`, with a fallback orientation (EXIF value 1-8) and colour space
+/// for JPEGs that carry none themselves, e.g. the preview embedded in a RAW file.
+/// Untagged JPEGs are taken as sRGB.
+pub fn decode_oriented(
+    bytes: &[u8],
+    max_dim: Option<u32>,
+    fallback: Option<u8>,
+    fallback_space: Option<crate::colour::Space>,
+) -> Result<RgbImage, String> {
     use image::ImageDecoder;
     let mut dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let icc = dec.icc_profile().ok().flatten();
+    let exif = dec.exif_metadata().ok().flatten();
+    let space = crate::colour::jpeg_space(icc.as_deref(), exif.as_deref()).or(fallback_space).unwrap_or_default();
     let orientation = match dec.orientation() {
         Ok(o) if o != image::metadata::Orientation::NoTransforms => o,
         _ => fallback
@@ -66,7 +77,14 @@ pub fn decode_oriented(bytes: &[u8], max_dim: Option<u32>, fallback: Option<u8>)
     };
     img.apply_orientation(orientation);
     let rgb = img.to_rgb8();
-    Ok(RgbImage { w: rgb.width() as usize, h: rgb.height() as usize, px: Arc::new(rgb.into_raw()) })
+    Ok(RgbImage { w: rgb.width() as usize, h: rgb.height() as usize, px: Arc::new(rgb.into_raw()), space })
+}
+
+/// EXIF orientation (1-8) of a JPEG, read from its header only (no pixel decode).
+pub fn jpeg_orientation(bytes: &[u8]) -> Option<u8> {
+    use image::ImageDecoder;
+    let mut dec = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    Some(dec.orientation().ok()?.to_exif())
 }
 
 /// EXIF orientation (1-8) from the first IFD of a TIFF-based file (CR2, NEF, ARW,
@@ -98,15 +116,49 @@ pub fn tiff_orientation(d: &[u8]) -> Option<u8> {
     None
 }
 
-/// Build texture data, histogram and (optionally) a clipping highlight mask.
+/// Default clipping-overlay colours: blown highlights, crushed shadows.
+pub const CLIP_HOT: [u8; 3] = [255, 40, 60];
+pub const CLIP_COLD: [u8; 3] = [40, 120, 255];
+
+/// Set the EXIF orientation (1-8) in the first IFD of a TIFF structure, if present.
+pub fn set_tiff_orientation(d: &mut [u8], v: u16) {
+    let le = match d.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return,
+    };
+    let rd16 = |d: &[u8], o: usize| -> Option<u16> {
+        let b = d.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let Some(ifd) = d.get(4..8).map(|b| {
+        let a = [b[0], b[1], b[2], b[3]];
+        (if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) }) as usize
+    }) else {
+        return;
+    };
+    let n = rd16(d, ifd).unwrap_or(0) as usize;
+    for i in 0..n.min(512) {
+        let e = ifd + 2 + i * 12;
+        if rd16(d, e) == Some(0x0112)
+            && let Some(slot) = d.get_mut(e + 8..e + 10)
+        {
+            slot.copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+            return;
+        }
+    }
+}
+
+/// Build texture data, histogram and (optionally) a clipping highlight mask in the
+/// given `[highlights, shadows]` colours.
 /// `hi`: a channel >= hi counts as blown. `lo`: all channels <= lo counts as crushed.
-pub fn analyze(img: &RgbImage, mask: bool, hi: u8, lo: u8) -> Analyzed {
+pub fn analyze(img: &RgbImage, mask_colors: Option<[Color32; 2]>, hi: u8, lo: u8) -> Analyzed {
     let mut hist = Histogram::default();
     let n = img.w * img.h;
+    let mask = mask_colors.is_some();
     let mut m = if mask { vec![Color32::TRANSPARENT; n] } else { Vec::new() };
     let (mut nhi, mut nlo) = (0u32, 0u32);
-    let hot = Color32::from_rgb(255, 40, 60);
-    let cold = Color32::from_rgb(40, 120, 255);
+    let [hot, cold] = mask_colors.unwrap_or([Color32::TRANSPARENT; 2]);
 
     for (i, p) in img.px.as_chunks::<3>().0.iter().enumerate() {
         let (r, g, b) = (p[0], p[1], p[2]);
@@ -131,7 +183,9 @@ pub fn analyze(img: &RgbImage, mask: bool, hi: u8, lo: u8) -> Analyzed {
     }
     hist.total = n as u32;
 
-    let image = ColorImage::from_rgb([img.w, img.h], &img.px);
+    // On-screen copy in the display's colour space; the statistics above stay on the file's values
+    let mut image = ColorImage::from_rgb([img.w, img.h], &img.px);
+    crate::colour::to_display(&img.space, &mut image);
     let mask = mask.then(|| {
         let mut ci = ColorImage::filled([img.w, img.h], Color32::TRANSPARENT);
         ci.pixels = m;
@@ -188,8 +242,8 @@ mod tests {
     fn histogram_and_clipping() {
         // 4 pixels: white, black, mid grey, pure red
         let px = vec![255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 0, 0];
-        let img = RgbImage { w: 2, h: 2, px: Arc::new(px) };
-        let a = analyze(&img, true, 250, 4);
+        let img = RgbImage { w: 2, h: 2, px: Arc::new(px), space: Default::default() };
+        let a = analyze(&img, Some([Color32::RED, Color32::BLUE]), 250, 4);
         assert_eq!(a.hist.total, 4);
         assert_eq!(a.hist.r[255], 2);
         assert_eq!(a.hist.l[0], 1);
@@ -197,7 +251,8 @@ mod tests {
         assert!((a.clip_lo - 0.25).abs() < 1e-6);
         let m = a.mask.unwrap();
         assert_eq!(m.pixels[2], Color32::TRANSPARENT);
-        assert_ne!(m.pixels[0], Color32::TRANSPARENT);
+        assert_eq!(m.pixels[0], Color32::RED, "blown pixel in the highlight colour");
+        assert_eq!(m.pixels[1], Color32::BLUE, "crushed pixel in the shadow colour");
     }
 
     #[test]
@@ -233,7 +288,7 @@ mod tests {
         let img = decode_jpeg(&tagged, None).unwrap();
         assert_eq!((img.w, img.h), (2, 4), "EXIF rotation not applied");
         // RAW preview without EXIF: fallback orientation from the RAW header
-        let img = decode_oriented(&jpg, None, Some(8)).unwrap();
+        let img = decode_oriented(&jpg, None, Some(8), None).unwrap();
         assert_eq!((img.w, img.h), (2, 4));
     }
 
@@ -248,7 +303,7 @@ mod tests {
                 px.extend_from_slice(&[v, v, v]);
             }
         }
-        let img = RgbImage { w, h, px: Arc::new(px) };
+        let img = RgbImage { w, h, px: Arc::new(px), space: Default::default() };
         let p = peaking(&img, 50, Color32::RED);
         let at = |x: usize| p.pixels[4 * w + x] != Color32::TRANSPARENT;
         assert!(at(7) || at(8), "hard edge not marked");

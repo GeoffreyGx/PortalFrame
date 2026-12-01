@@ -48,6 +48,9 @@ pub struct Prefs {
     pub clip: bool,
     pub hi: u8,
     pub lo: u8,
+    /// Clipping-overlay colours: blown highlights, crushed shadows
+    pub clip_hot: [u8; 3],
+    pub clip_cold: [u8; 3],
     pub hist: HistMode,
     pub mode: ShootMode,
     pub shot: ShotKind,
@@ -66,6 +69,15 @@ pub struct Prefs {
     pub show_all: bool,
     pub camera_lcd: bool,
     pub keep_awake: bool,
+    /// Live-view rotation set by hand, degrees clockwise (0, 90, 180, 270)
+    pub rotate: u16,
+    /// Rotate live view to follow the camera (orientation sensor, else the last shot)
+    pub rotate_auto: bool,
+    /// The camera's orientation sensor turned out to count the other way round
+    /// (learned by comparing it with the EXIF orientation of a shot)
+    pub rotate_flip: bool,
+    /// Small electronic-level overlay in the top-right corner of live view
+    pub level: bool,
     /// Module order and placement
     pub layout: Vec<(Module, Place)>,
     pub main_tab: Tab,
@@ -101,6 +113,8 @@ impl Default for Prefs {
             clip: true,
             hi: 250,
             lo: 4,
+            clip_hot: crate::imaging::CLIP_HOT,
+            clip_cold: crate::imaging::CLIP_COLD,
             hist: HistMode::Rgb,
             mode: ShootMode::Single,
             shot: ShotKind::Normal,
@@ -118,6 +132,10 @@ impl Default for Prefs {
             show_all: false,
             camera_lcd: false,
             keep_awake: true,
+            rotate: 0,
+            rotate_auto: false,
+            rotate_flip: false,
+            level: false,
             layout: Module::ALL.iter().map(|m| (*m, Place::Main)).collect(),
             main_tab: Tab::Live,
             main_n: 4,
